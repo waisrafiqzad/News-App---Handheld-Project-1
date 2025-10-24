@@ -5,11 +5,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.rememberAsyncImagePainter
-import com.example.newsappproject1.Article
 import com.example.newsappproject1.NewsApiManager
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.location.Geocoder
 import android.net.Uri
 import android.os.Bundle
@@ -18,6 +16,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,11 +26,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.example.newsappproject1.NEWS_API_KEY
 import com.example.newsappproject1.ui.theme.NewsAppProject1Theme
 import com.google.android.gms.maps.CameraUpdateFactory
 import com.google.android.gms.maps.GoogleMap
@@ -109,6 +106,7 @@ fun MapsScreen(mapView: MapView, activityScope: CoroutineScope) {
 
     var articles by remember { mutableStateOf<List<Article>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
+    var showArticles by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var currentSearchTerm by remember { mutableStateOf<String?>("location") } // Displayed search term
 
@@ -131,8 +129,9 @@ fun MapsScreen(mapView: MapView, activityScope: CoroutineScope) {
         // Compose wrapper for MapView
         Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(400.dp)
+                .fillMaxSize()
+                //.fillMaxWidth()
+                //.height(400.dp)
         ) {
             AndroidView(factory = { mapView }, modifier = Modifier.fillMaxSize()) { mv ->
                 mv.getMapAsync { gMap ->
@@ -147,11 +146,14 @@ fun MapsScreen(mapView: MapView, activityScope: CoroutineScope) {
                                 .putString(PREF_KEY_LNG, latLng.longitude.toString())
                                 .putString(PREF_KEY_NAME, placeName)
                                 .apply()
+                            showArticles = true
                         },
                         onFetchStart = { loading -> isLoading = loading },
                         onArticlesFetched = { articles = it },
                         onError = { errorMessage = it },
-                        onSearchTermUpdate = { currentSearchTerm = it }
+                        onSearchTermUpdate = { placeName ->
+                            currentSearchTerm = placeName
+                        showArticles = true }
                     )
                     gMap.uiSettings.isZoomGesturesEnabled = true
                 }
@@ -177,6 +179,37 @@ fun MapsScreen(mapView: MapView, activityScope: CoroutineScope) {
                     }
                 }) {
                     Text("-", fontSize = 32.sp)
+                }
+            }
+
+            if (showArticles) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(400.dp)
+                        .align(Alignment.BottomCenter)
+                        .padding(8.dp)
+                        .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.95f))
+                        .padding(8.dp)
+                ) {
+                    if (isLoading) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    errorMessage?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+
+                    if (articles.isNotEmpty()) {
+                        Text(
+                            text = "Results from ${currentSearchTerm ?: "selected location"}",
+                            style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier
+                                .padding(vertical = 8.dp)
+                                .align(Alignment.CenterHorizontally)
+                        )
+                    }
+
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(articles) { article ->
+                            ArticleListItem(article) { internalOpenUrl(context, article.url) }
+                        }
+                    }
                 }
             }
 
@@ -220,7 +253,7 @@ private fun setupMapClickHandler(
     gMap: GoogleMap,
     startMarker: LatLng?,
     startName: String?,
-    scope: CoroutineScope, // Now requires a CoroutineScope
+    scope: CoroutineScope,
     onNewSelection: (LatLng, String) -> Unit,
     onFetchStart: (Boolean) -> Unit,
     onArticlesFetched: (List<Article>) -> Unit,
@@ -230,48 +263,53 @@ private fun setupMapClickHandler(
     try {
         val initialZoom = 2.0f
         val initialLatLng = startMarker ?: LatLng(20.0, 0.0)
-        gMap.moveCamera(CameraUpdateFactory.newLatLngZoom(initialLatLng, if (startMarker != null) 6f else initialZoom))
+        gMap.moveCamera(
+            CameraUpdateFactory.newLatLngZoom(
+                initialLatLng,
+                if (startMarker != null) 6f else initialZoom
+            )
+        )
 
-        // If there was a saved marker, add it
-        startMarker?.let { latLng ->
+        // Keep a reference to the currently active marker
+        var currentMarker = startMarker?.let { latLng ->
             val label = startName ?: "Saved Location"
-            gMap.addMarker(MarkerOptions().position(latLng).title(label))
             onSearchTermUpdate(label)
+            gMap.addMarker(MarkerOptions().position(latLng).title(label))
         }
 
-        // Long press listener
+        // Handle long-presses on the map
         gMap.setOnMapLongClickListener { latLng ->
-            // Clear previous markers and add new
-            gMap.clear()
-            val marker = gMap.addMarker(MarkerOptions().position(latLng).title("Locating..."))
+            // If a marker already exists, remove it instead of clearing the entire map
+            currentMarker?.remove()
 
-            // Animate camera to the marker with zoom (UI operation - always safe on main)
+            // Add a new marker
+            currentMarker = gMap.addMarker(MarkerOptions().position(latLng).title("Locating..."))
             gMap.animateCamera(CameraUpdateFactory.newLatLngZoom(latLng, 8f))
 
-            // Start the entire operation in the Coroutine Scope
+            // Fetch news and update UI
             scope.launch(Dispatchers.Main) {
-                // UI update: start loading and clear errors
                 onFetchStart(true)
                 onError(null)
                 onArticlesFetched(emptyList())
 
                 try {
-                    // 1. Reverse Geocode (Blocking call, must run on IO)
+                    // Reverse geocode to get place name
                     val placeName = withContext(Dispatchers.IO) {
                         reverseGeocodePreferRegion(context, latLng.latitude, latLng.longitude)
                     }
 
-                    // UI update: Update marker title and search term state
-                    marker?.title = "Results for $placeName"
+                    // Update marker title with the proper name
+                    currentMarker?.title = placeName
+                    currentMarker?.showInfoWindow()
+
                     onSearchTermUpdate(placeName)
 
-                    // 2. Fetch Articles (Network call, must run on IO)
+                    // Fetch news articles for this location
                     val api = NewsApiManager()
                     val fetched = withContext(Dispatchers.IO) {
                         api.searchArticles(query = placeName, sourceIds = "", apiKey = NEWS_API_KEY)
                     }
 
-                    // UI update: Article results
                     onArticlesFetched(fetched)
                     onNewSelection(latLng, placeName)
 
@@ -285,17 +323,16 @@ private fun setupMapClickHandler(
                     onError("Failed to fetch articles: ${e.message}")
                     onArticlesFetched(emptyList())
                 } finally {
-                    // UI update: stop loading
                     onFetchStart(false)
                 }
             }
         }
     } catch (e: Exception) {
         Log.e("MapsActivity", "Map setup failed", e)
-        // UI update: General map setup error
         onError(e.message)
     }
 }
+
 
 private fun reverseGeocodePreferRegion(context: Context, lat: Double, lng: Double): String {
     return try {
